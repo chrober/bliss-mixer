@@ -25,6 +25,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
+use std::io::{BufReader, Read};
 use std::num::NonZero;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime};
@@ -163,9 +164,25 @@ struct MatchedArtist {
     tracks: Vec<TrackFile>,
 }
 
-fn candidate_ids_from_snapshot(db: &db::Db, snapshot: &str) -> Result<HashSet<u64>, String> {
+#[derive(Serialize)]
+struct CandidateSnapshotTiming {
+    snapshot_read_ms: u64,
+    resolve_ids_ms: u64,
+}
+
+fn read_candidate_snapshot<R: Read>(reader: R) -> Result<HashSet<String>, String> {
+    serde_json::from_reader(BufReader::new(reader)).map_err(|e| format!("{e}"))
+}
+
+fn candidate_ids_from_snapshot(
+    db: &db::Db,
+    snapshot: &str,
+) -> Result<(HashSet<u64>, CandidateSnapshotTiming), String> {
+    let read_start = Instant::now();
     let file = std::fs::File::open(snapshot).map_err(|e| e.to_string())?;
-    let files: HashSet<String> = serde_json::from_reader(file).map_err(|e| format!("{e}"))?;
+    let files = read_candidate_snapshot(file)?;
+    let snapshot_read_ms = read_start.elapsed().as_millis() as u64;
+    let resolve_start = Instant::now();
     let mut statement = db
         .conn
         .prepare("SELECT rowid, File FROM TracksV2 WHERE Ignore IS NOT 1")
@@ -182,7 +199,13 @@ fn candidate_ids_from_snapshot(db: &db::Db, snapshot: &str) -> Result<HashSet<u6
             ids.insert(id);
         }
     }
-    Ok(ids)
+    Ok((
+        ids,
+        CandidateSnapshotTiming {
+            snapshot_read_ms,
+            resolve_ids_ms: resolve_start.elapsed().as_millis() as u64,
+        },
+    ))
 }
 
 fn library_similars(tree: &tree::Tree, metrics: &[f32; tree::DIMENSIONS], wanted: usize, allowed: Option<&HashSet<u64>>, total: usize) -> Vec<tree::Sim> {
@@ -524,15 +547,15 @@ pub async fn mix(req: HttpRequest, payload: web::Json<MixParams>) -> HttpRespons
     let all_db_genres = req.app_data::<web::Data<HashSet<String>>>().unwrap();
     let db_path = req.app_data::<web::Data<String>>().unwrap();
     let db = db::Db::new(db_path);
-    let candidate_ids = match payload.candidate_library_snapshot.as_deref() {
+    let (candidate_ids, candidate_timing) = match payload.candidate_library_snapshot.as_deref() {
         Some(path) => match candidate_ids_from_snapshot(&db, path) {
-            Ok(ids) => Some(ids),
+            Ok((ids, timing)) => (Some(ids), Some(timing)),
             Err(error) => {
                 return HttpResponse::BadRequest()
                     .body(format!("Cannot read candidate library snapshot: {error}"))
             }
         },
-        None => None,
+        None => (None, None),
     };
     let candidate_search_total: usize = if candidate_ids.is_some() {
         db.conn.query_row("SELECT COUNT(*) FROM TracksV2 WHERE Ignore IS NOT 1", [], |row| row.get(0)).unwrap_or(0)
@@ -1218,6 +1241,11 @@ pub async fn mix(req: HttpRequest, payload: web::Json<MixParams>) -> HttpRespons
     if candidate_ids.is_some() {
         http_resp.set_header("X-Bliss-Candidate-Library", "enforced");
     }
+    if let Some(timing) = candidate_timing {
+        if let Ok(json) = serde_json::to_string(&timing) {
+            http_resp.set_header("X-Bliss-Candidate-Timing", json);
+        }
+    }
     if let Some(di) = debug_info {
         if let Ok(json) = serde_json::to_string(&di) {
             log::debug!("Adaptive weights debug: {}", json);
@@ -1450,6 +1478,34 @@ mod list_tests {
     use super::*;
 
     #[test]
+    fn candidate_snapshot_reader_batches_underlying_reads() {
+        use std::io::Read;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingReader<'a> {
+            input: &'a [u8],
+            calls: &'a AtomicUsize,
+        }
+        impl Read for CountingReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.input.read(buf)
+            }
+        }
+        let calls = AtomicUsize::new(0);
+        let input = format!("[{}]", vec!["\"inside.flac\""; 2000].join(","));
+        let files = read_candidate_snapshot(CountingReader {
+            input: input.as_bytes(),
+            calls: &calls,
+        }).unwrap();
+        assert_eq!(files, ["inside.flac".to_string()].iter().cloned().collect());
+        assert!(
+            calls.load(Ordering::Relaxed) < 20,
+            "snapshot reads must be buffered"
+        );
+    }
+
+    #[test]
     fn mix_keeps_new_candidates_within_snapshot_in_all_search_modes() {
         actix_web::rt::System::new("library-test").block_on(async {
         use actix_web::test;
@@ -1481,6 +1537,11 @@ mod list_tests {
                 .to_http_request();
             let mut response = mix(req, web::Json(serde_json::from_value(payload).unwrap())).await;
             assert_eq!(response.headers().get("X-Bliss-Candidate-Library").unwrap(), "enforced");
+            let timing: serde_json::Value = serde_json::from_str(
+                response.headers().get("X-Bliss-Candidate-Timing").unwrap().to_str().unwrap(),
+            ).unwrap();
+            assert!(timing["snapshot_read_ms"].is_u64());
+            assert!(timing["resolve_ids_ms"].is_u64());
             let body = match response.take_body() {
                 actix_web::body::ResponseBody::Body(actix_web::body::Body::Bytes(bytes))
                 | actix_web::body::ResponseBody::Other(actix_web::body::Body::Bytes(bytes)) => bytes,
@@ -1523,12 +1584,13 @@ mod list_tests {
         let database = db::Db::new(&db_path.to_string_lossy().into_owned());
         database.conn.execute_batch("CREATE TABLE TracksV2 (File TEXT, Ignore INTEGER); INSERT INTO TracksV2 VALUES ('inside.flac', 0), ('outside.flac', 0), ('ignored.flac', 1);").unwrap();
         std::fs::write(&snapshot, "[\"inside.flac\",\"ignored.flac\"]").unwrap();
-        let ids = candidate_ids_from_snapshot(&database, snapshot.to_str().unwrap()).unwrap();
+        let (ids, _) = candidate_ids_from_snapshot(&database, snapshot.to_str().unwrap()).unwrap();
         assert_eq!(ids, [1u64].iter().copied().collect());
         std::fs::write(&snapshot, "[]").unwrap();
         assert!(
             candidate_ids_from_snapshot(&database, snapshot.to_str().unwrap())
                 .unwrap()
+                .0
                 .is_empty()
         );
         std::fs::write(&snapshot, "invalid json").unwrap();
