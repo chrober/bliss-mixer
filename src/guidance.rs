@@ -7,8 +7,8 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
-use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 const HOST_NAME: &str = "bliss-mixer";
 const LOG_EVENTS_KEY: &str = "log_events_v1";
@@ -64,27 +64,51 @@ fn run_provider_session(
         .stdout
         .take()
         .ok_or("provider stdout is unavailable")?;
-    let child = Arc::new(Mutex::new(child));
-    let worker_child = Arc::clone(&child);
     let worker_request = request.clone();
     let (sender, receiver) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let result = exchange_session(stdin, stdout, &worker_request);
-        if let Ok(mut child) = worker_child.lock() {
-            let _ = child.wait();
-        }
         let _ = sender.send(result);
     });
     let timeout = Duration::from_millis(request.deadline_ms.max(1));
-    match receiver.recv_timeout(timeout) {
-        Ok(result) => result,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            if let Ok(mut child) = child.lock() {
-                let _ = child.kill();
-            }
-            Err("provider session exceeded its deadline".into())
+    let started = Instant::now();
+    let result = match receiver.recv_timeout(timeout) {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
         }
-        Err(error) => Err(format!("provider session failed: {error}")),
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return match error {
+                mpsc::RecvTimeoutError::Timeout => {
+                    Err("provider session exceeded its deadline".into())
+                }
+                _ => Err(format!("provider session failed: {error}")),
+            };
+        }
+    };
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return Ok(result),
+            Ok(None) if started.elapsed() < timeout => {
+                std::thread::sleep(
+                    Duration::from_millis(10).min(timeout.saturating_sub(started.elapsed())),
+                );
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("provider session exceeded its deadline".into());
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("provider process wait failed: {error}"));
+            }
+        }
     }
 }
 
@@ -402,6 +426,52 @@ mod tests {
                 ),
             ],
         )
+    }
+
+    #[test]
+    fn provider_that_remains_alive_after_close_cannot_exceed_deadline() {
+        let (program, mut argv) = fixture_provider_command();
+        #[cfg(windows)]
+        argv.last_mut()
+            .unwrap()
+            .push_str("; Start-Sleep -Seconds 5");
+        #[cfg(not(windows))]
+        argv.last_mut().unwrap().push_str("; exec sleep 5");
+        let started = std::time::Instant::now();
+        let response = score(GuidanceHostRequestV1 {
+            request_version: "guidance_host_request_v1".into(),
+            job_id: "deadline-test".into(),
+            request_id: "dstm-candidate-pool".into(),
+            deadline_ms: 1_500,
+            provider: GuidanceProviderConfig {
+                provider_id: "library-signals-guidance".into(),
+                program,
+                argv,
+                options: json!({}),
+                artifacts: vec![],
+                resources: vec![],
+            },
+            policy: json!({}),
+            anchors: vec![],
+            context: ScoreContext {
+                scope: GuidanceScope::Global,
+                left_anchor_id: None,
+                right_anchor_id: None,
+                context_track_ids: vec![],
+            },
+            candidates: vec![],
+        });
+        let elapsed = started.elapsed();
+        assert!(!response.valid);
+        assert_eq!(
+            response.diagnostic,
+            "provider session exceeded its deadline"
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "provider exceeded deadline: {:?}",
+            elapsed
+        );
     }
 
     #[test]
