@@ -67,7 +67,11 @@ fn run_provider_session(
     let worker_request = request.clone();
     let (sender, receiver) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        let result = exchange_session(stdin, stdout, &worker_request);
+        let result = if worker_request.policy.get("selected_channels").is_some() {
+            exchange_session_v3(stdin, stdout, &worker_request)
+        } else {
+            exchange_session(stdin, stdout, &worker_request)
+        };
         let _ = sender.send(result);
     });
     let timeout = Duration::from_millis(request.deadline_ms.max(1));
@@ -110,6 +114,190 @@ fn run_provider_session(
             }
         }
     }
+}
+
+fn exchange_session_v3(
+    mut stdin: impl Write,
+    stdout: impl std::io::Read,
+    request: &GuidanceHostRequestV1,
+) -> Result<(Vec<GuidanceSignal>, Diagnostics), String> {
+    use bliss_playlist_guidance_spi::{
+        V3Anchor, V3Candidate, V3ChannelSelection, V3GuidanceRequest, V3ResourceConsistency,
+        V3ResourceDescriptor, V3_PROTOCOL_NAME, V3_SPI_VERSION,
+    };
+    let mut stdout = BufReader::new(stdout);
+    let describe = V3GuidanceRequest::Describe {
+        spi_version: V3_SPI_VERSION,
+        protocol: V3_PROTOCOL_NAME.into(),
+        supported_scopes: vec!["global".into(), "edge".into()],
+        supported_host_policies: vec!["bounded_influence".into()],
+        preparation_capabilities: vec![],
+        aggregation_capabilities: vec!["bounded_signal_families_v1".into()],
+    };
+    let manifest_line = exchange_v3(&mut stdin, &mut stdout, &describe)?;
+    let manifest = bliss_playlist_guidance_spi::decode_v3_manifest(
+        &manifest_line,
+        &request.provider.provider_id,
+    )
+    .map_err(|error| format!("invalid provider manifest: {error}"))?;
+    let selected_channels: Vec<V3ChannelSelection> = serde_json::from_value(
+        request
+            .policy
+            .get("selected_channels")
+            .cloned()
+            .ok_or("missing channel selection")?,
+    )
+    .map_err(|error| format!("invalid channel selection: {error}"))?;
+    let prepare = V3GuidanceRequest::Prepare {
+        spi_version: V3_SPI_VERSION,
+        job_id: request.job_id.clone(),
+        options: request.provider.options.clone(),
+        artifacts: request.provider.artifacts.clone(),
+        resources: request
+            .provider
+            .resources
+            .iter()
+            .map(|resource| V3ResourceDescriptor {
+                kind: resource.kind.clone(),
+                path: resource.path.clone(),
+                access: resource.access.clone(),
+                consistency: V3ResourceConsistency::Live,
+            })
+            .collect(),
+        anchors: request
+            .anchors
+            .iter()
+            .map(|anchor| V3Anchor {
+                anchor_id: anchor.anchor_id.clone(),
+                track: V3Candidate {
+                    candidate: anchor.track.clone(),
+                    identities: vec![],
+                },
+            })
+            .collect(),
+        selected_channels,
+    };
+    let report = bliss_playlist_guidance_spi::negotiate_v3_report(
+        &request.provider.provider_id,
+        &describe,
+        &manifest,
+        &prepare,
+        request.context.scope.clone(),
+    )
+    .map_err(|error| format!("guidance negotiation failed: {error}"))?;
+    let prepare = bliss_playlist_guidance_spi::filter_v3_prepare(&prepare, &[&report])
+        .map_err(|error| format!("guidance negotiation failed: {error}"))?;
+    let prepared = exchange_v3(&mut stdin, &mut stdout, &prepare)?;
+    let prepared: GuidanceResponse = serde_json::from_str(&prepared)
+        .map_err(|error| format!("invalid prepared response: {error}"))?;
+    let prepared_diagnostics = match prepared {
+        GuidanceResponse::Prepared {
+            provider_id,
+            diagnostics,
+            ..
+        } if provider_id == request.provider.provider_id => diagnostics,
+        _ => return Err("provider did not return matching prepared".into()),
+    };
+    let score = V3GuidanceRequest::Score {
+        spi_version: V3_SPI_VERSION,
+        request_id: request.request_id.clone(),
+        context: request.context.clone(),
+        candidates: request
+            .candidates
+            .iter()
+            .cloned()
+            .map(|candidate| V3Candidate {
+                candidate,
+                identities: vec![],
+            })
+            .collect(),
+    };
+    let scores = exchange_v3(&mut stdin, &mut stdout, &score)?;
+    let scores = bliss_playlist_guidance_spi::decode_v3_scores(&scores)
+        .map_err(|error| format!("invalid provider scores: {error}"))?;
+    bliss_playlist_guidance_spi::validate_v3_score_exchange(&prepare, &score, &scores, &report)
+        .map_err(|error| format!("invalid provider score exchange: {error}"))?;
+    if scores
+        .signals
+        .iter()
+        .any(|signal| !signal.explanations.is_empty())
+    {
+        return Err("v3 structured explanations require a v3 host response".into());
+    }
+    let mut diagnostics = scores.diagnostics;
+    merge_log_events(&prepared_diagnostics, &mut diagnostics);
+    let details = diagnostics
+        .details
+        .get_or_insert_with(|| serde_json::json!({}));
+    if !details.is_object() {
+        *details = serde_json::json!({"provider_details": details.clone()});
+    }
+    details["guidance_v3_negotiation"] = serde_json::to_value(&report)
+        .map_err(|error| format!("cannot serialize guidance negotiation report: {error}"))?;
+    let closed = exchange_v3(
+        &mut stdin,
+        &mut stdout,
+        &V3GuidanceRequest::Close {
+            spi_version: V3_SPI_VERSION,
+        },
+    )?;
+    let closed: GuidanceResponse = serde_json::from_str(&closed)
+        .map_err(|error| format!("invalid closed response: {error}"))?;
+    expect_provider(closed, "closed", &request.provider.provider_id)?;
+    Ok((
+        scores
+            .signals
+            .into_iter()
+            .map(|signal| signal.signal)
+            .collect(),
+        diagnostics,
+    ))
+}
+
+fn exchange_v3(
+    stdin: &mut impl Write,
+    stdout: &mut impl BufRead,
+    request: &bliss_playlist_guidance_spi::V3GuidanceRequest,
+) -> Result<String, String> {
+    use std::io::Read;
+    let encoded = serde_json::to_string(request).map_err(|error| error.to_string())?;
+    bliss_playlist_guidance_spi::decode_v3_request(&encoded)
+        .map_err(|error| format!("invalid v3 host request: {error}"))?;
+    writeln!(stdin, "{encoded}")
+        .map_err(|error| format!("provider input write failed: {error}"))?;
+    stdin
+        .flush()
+        .map_err(|error| format!("provider input flush failed: {error}"))?;
+    let mut line = String::new();
+    if matches!(
+        request,
+        bliss_playlist_guidance_spi::V3GuidanceRequest::Describe { .. }
+    ) {
+        let limit = bliss_playlist_guidance_spi::MAX_V3_MANIFEST_BYTES;
+        stdout
+            .take((limit + 1) as u64)
+            .read_line(&mut line)
+            .map_err(|error| format!("provider output read failed: {error}"))?;
+        if line.len() > limit {
+            return Err("provider manifest exceeds size limit".into());
+        }
+    } else {
+        stdout
+            .read_line(&mut line)
+            .map_err(|error| format!("provider output read failed: {error}"))?;
+    }
+    if line.is_empty() {
+        return Err("provider ended without a response".into());
+    }
+    let value: Value = serde_json::from_str(&line)
+        .map_err(|error| format!("invalid provider response: {error}"))?;
+    if value.get("type").and_then(Value::as_str) == Some("error") {
+        return Err(format!(
+            "provider error {}: {}",
+            value["code"], value["message"]
+        ));
+    }
+    Ok(line)
 }
 
 fn exchange_session(
@@ -346,6 +534,19 @@ fn contribution(policy: &Value, signal: &GuidanceSignal) -> f64 {
 }
 
 fn influence(policy: &Value, signal: &GuidanceSignal) -> f64 {
+    if let Some(weight) = policy
+        .get("selected_channels")
+        .and_then(Value::as_array)
+        .and_then(|channels| {
+            channels.iter().find(|entry| {
+                entry.get("channel").and_then(Value::as_str) == Some(signal.channel.as_str())
+            })
+        })
+        .and_then(|entry| entry.get("weight"))
+        .and_then(Value::as_f64)
+    {
+        return weight.clamp(-1.0, 1.0);
+    }
     if !signal
         .channel
         .bytes()
@@ -389,6 +590,78 @@ mod tests {
     #[test]
     fn capability_metadata_identifies_bounded_signal_family_support() {
         assert_eq!(super::capabilities()["bounded_signal_families_v1"], true);
+    }
+
+    #[test]
+    fn v3_session_negotiates_provider_defined_channels_and_preserves_observations() {
+        let request: GuidanceHostRequestV1 = serde_json::from_value(json!({
+            "request_version":"guidance_host_request_v1", "job_id":"mix", "request_id":"r",
+            "deadline_ms":1000, "provider":{"provider_id":"third-party", "program":"unused"},
+            "policy":{"selected_channels":[{"channel":"personal_rating", "policy":"bounded_influence", "weight":0.7}]},
+            "context":{"scope":"global"}, "candidates":[{"candidate_id":"a"}]
+        })).unwrap();
+        let transcript = concat!(
+            "{\"type\":\"manifest\",\"spi_version\":3,\"provider_id\":\"third-party\",\"provider_version\":\"1\",\"protocol\":\"bliss-guidance-jsonl-v3\",\"capabilities\":[],\"channels\":[{\"channel\":\"personal_rating\",\"scopes\":[\"global\"],\"supported_host_policies\":[\"bounded_influence\"]}]}\n",
+            "{\"type\":\"prepared\",\"provider_id\":\"third-party\",\"snapshot_id\":null,\"diagnostics\":{}}\n",
+            "{\"type\":\"scores\",\"provider_id\":\"third-party\",\"request_id\":\"r\",\"signals\":[{\"candidate_id\":\"a\",\"channel\":\"personal_rating\",\"scope\":\"global\",\"score\":0.5,\"confidence\":1.0,\"observation\":{\"rating\":4}}],\"diagnostics\":{}}\n",
+            "{\"type\":\"closed\",\"provider_id\":\"third-party\"}\n"
+        );
+        let mut written = Vec::new();
+        let (signals, diagnostics) =
+            exchange_session_v3(&mut written, transcript.as_bytes(), &request).unwrap();
+        assert_eq!(signals[0].observation.as_ref().unwrap()["rating"], 4);
+        assert_eq!(
+            diagnostics.details.unwrap()["guidance_v3_negotiation"]["provider_id"],
+            "third-party"
+        );
+        assert!(
+            (selection_trace(&request, &signals).candidates[0].guidance[0].contribution - 0.35)
+                .abs()
+                < 1e-12
+        );
+        let written = String::from_utf8(written).unwrap();
+        let requests: Vec<Value> = written
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(requests[0]["spi_version"], 3);
+        assert_eq!(
+            requests[1]["selected_channels"][0]["channel"],
+            "personal_rating"
+        );
+        let bad_transcript = transcript.replace(
+            "\"candidate_id\":\"a\"",
+            "\"candidate_id\":\"not-admitted\"",
+        );
+        assert!(exchange_session_v3(&mut Vec::new(), bad_transcript.as_bytes(), &request).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires BLISS_V3_LIBRARY_SIGNALS pointing to the separately built v3 provider"]
+    fn v3_session_scores_real_library_signals_provider() {
+        let provider = std::env::var("BLISS_V3_LIBRARY_SIGNALS").unwrap();
+        let dir = std::env::temp_dir().join(format!("mixer-v3-provider-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let db_path = dir.join("history.sqlite");
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch("CREATE TABLE tracks_persistent(urlmd5 TEXT PRIMARY KEY, playCount INTEGER, lastPlayed INTEGER, added INTEGER); INSERT INTO tracks_persistent VALUES ('track-a', 4, 800, 100);").unwrap();
+        drop(db);
+        let artifact = dir.join("candidates.json");
+        std::fs::write(&artifact, r#"{"schema_version":1,"schema_identity":"eligible-candidate-identities-v1","candidates":[{"candidate_id":"a","lms_urlmd5":"track-a"}]}"#).unwrap();
+        let request: GuidanceHostRequestV1 = serde_json::from_value(json!({
+            "request_version":"guidance_host_request_v1", "job_id":"mix", "request_id":"r", "deadline_ms":5000,
+            "provider":{"provider_id":"library-signals-guidance", "program":provider,
+                "options":{"as_of_unix_seconds":1000},
+                "artifacts":[{"kind":"eligible-candidate-identities-v1", "path":artifact, "sha256":"814b309bce52b0e3a0f90e562d5ea46133bf97778670549be7c837f095b10535"}],
+                "resources":[{"kind":"lms-persist-sqlite-v1", "path":db_path, "access":"read_only"}]},
+            "policy":{"selected_channels":[{"channel":"playcount", "policy":"bounded_influence", "weight":-0.8}]},
+            "context":{"scope":"global"}, "candidates":[{"candidate_id":"a", "lms_urlmd5":"track-a"}]
+        })).unwrap();
+        let response = score(request);
+        assert!(response.valid, "{}", response.diagnostic);
+        assert_eq!(response.signals.len(), 1);
+        assert_eq!(response.signals[0].channel, "playcount");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(windows)]
