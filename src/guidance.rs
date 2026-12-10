@@ -123,6 +123,10 @@ fn exchange_session(
         &mut stdout,
         &GuidanceRequest::Describe {
             spi_version: SPI_VERSION,
+            protocol: None,
+            supported_scopes: None,
+            supported_host_policies: None,
+            preparation_capabilities: None,
         },
     )?;
     match manifest {
