@@ -664,6 +664,36 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    #[ignore = "requires BLISS_V3_LASTFM and BLISS_V3_LISTENBRAINZ native binaries"]
+    fn v3_sessions_score_real_similarity_providers() {
+        let lastfm = std::env::var("BLISS_V3_LASTFM").unwrap();
+        let listenbrainz = std::env::var("BLISS_V3_LISTENBRAINZ").unwrap();
+        let path =
+            std::env::temp_dir().join(format!("mixer-v3-similarity-{}.json", std::process::id()));
+        let evidence = r#"{"schema_version":1,"edges":[{"source":{"kind":"track","id":"seed"},"resolved_candidate_id":"candidate","raw_score":0.9,"identity_confidence":0.8}]}"#;
+        std::fs::write(&path, evidence).unwrap();
+        for (provider_id, program, channel) in [
+            ("lastfm-guidance", lastfm, "lastfm_track"),
+            ("listenbrainz-guidance", listenbrainz, "listenbrainz_track"),
+        ] {
+            let request: GuidanceHostRequestV1 = serde_json::from_value(json!({
+                "request_version":"guidance_host_request_v1", "job_id":"mix", "request_id":"r", "deadline_ms":10000,
+                "provider":{"provider_id":provider_id,"program":program,"options":{"acquisition_mode":"artifact"},
+                    "artifacts":[{"kind":"resolved-lastfm-evidence-v1","path":path,"sha256":"865cb698c146775862dca0cdaa3186084202c40834c56ec4c07b1cd07cd1b40e"}],"resources":[]},
+                "policy":{"selected_channels":[{"channel":channel,"policy":"bounded_influence","weight":0.5}]},
+                "anchors":[{"anchor_id":"seed","candidate_id":"seed"}],
+                "context":{"scope":"global","context_track_ids":["seed"]},"candidates":[{"candidate_id":"candidate"}]
+            })).unwrap();
+            let response = score(request);
+            assert!(response.valid, "{provider_id}: {}", response.diagnostic);
+            assert_eq!(response.signals.len(), 1);
+            assert_eq!(response.signals[0].channel, channel);
+            assert!(response.selection_trace.unwrap().candidates[0].guidance[0].contribution > 0.0);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[cfg(windows)]
     fn fixture_provider_command() -> (String, Vec<String>) {
         let manifest = r#"{"type":"manifest","spi_version":2,"provider_id":"library-signals-guidance","provider_version":"fixture","protocol":"bliss-guidance-jsonl-v2","capabilities":["global_candidate_guidance"],"channels":[]}"#;
