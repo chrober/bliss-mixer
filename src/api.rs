@@ -1434,6 +1434,7 @@ pub async fn guidance_score(payload: web::Json<GuidanceHostRequestV1>) -> HttpRe
         match web::block(move || Ok::<_, std::io::Error>(guidance::score(request))).await {
             Ok(response) => response,
             Err(error) => GuidanceHostResponseV1 {
+                reader_lifecycle_v1: None,
                 response_version: "guidance_host_response_v1".into(),
                 valid: false,
                 signals: vec![],

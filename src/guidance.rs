@@ -1,7 +1,7 @@
 use bliss_playlist_guidance_spi::{
     Diagnostics, GuidanceHostRequestV1, GuidanceHostResponseV1, GuidanceRequest, GuidanceResponse,
-    GuidanceSignal, SelectionTraceCandidate, SelectionTraceContribution, SelectionTraceV1,
-    V3GuidanceSignal, SPI_VERSION,
+    GuidanceSignal, ReaderLifecycleV1, SelectionTraceCandidate, SelectionTraceContribution,
+    SelectionTraceV1, V3GuidanceSignal, SPI_VERSION,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -21,7 +21,8 @@ pub fn capabilities() -> Value {
 }
 
 pub fn score(request: GuidanceHostRequestV1) -> GuidanceHostResponseV1 {
-    match run_provider_session(&request) {
+    let (result, lifecycle) = run_provider_session(&request);
+    match result {
         Ok((signals, v3_signals, diagnostics)) => GuidanceHostResponseV1 {
             response_version: "guidance_host_response_v1".into(),
             valid: true,
@@ -30,6 +31,7 @@ pub fn score(request: GuidanceHostRequestV1) -> GuidanceHostResponseV1 {
             v3_signals,
             diagnostics,
             diagnostic: String::new(),
+            reader_lifecycle_v1: Some(lifecycle),
         },
         Err(diagnostic) => GuidanceHostResponseV1 {
             response_version: "guidance_host_response_v1".into(),
@@ -39,25 +41,39 @@ pub fn score(request: GuidanceHostRequestV1) -> GuidanceHostResponseV1 {
             diagnostics: Diagnostics::default(),
             selection_trace: None,
             diagnostic,
+            reader_lifecycle_v1: Some(lifecycle),
         },
     }
 }
 
 fn run_provider_session(
     request: &GuidanceHostRequestV1,
-) -> Result<(Vec<GuidanceSignal>, Vec<V3GuidanceSignal>, Diagnostics), String> {
+) -> (
+    Result<(Vec<GuidanceSignal>, Vec<V3GuidanceSignal>, Diagnostics), String>,
+    ReaderLifecycleV1,
+) {
     if request.request_version != "guidance_host_request_v1" {
-        return Err("unsupported guidance host request version".into());
+        return (
+            Err("unsupported guidance host request version".into()),
+            ReaderLifecycleV1::NotStarted,
+        );
     }
     if request.provider.program.is_empty() {
-        return Err("provider program is missing".into());
+        return (
+            Err("provider program is missing".into()),
+            ReaderLifecycleV1::NotStarted,
+        );
     }
     if request.provider.resources_v3.is_some()
         && (request.policy.get("selected_channels").is_none()
             || !request.provider.resources.is_empty())
     {
-        return Err(
-            "v3 resources require a v3 session and cannot be mixed with legacy resources".into(),
+        return (
+            Err(
+                "v3 resources require a v3 session and cannot be mixed with legacy resources"
+                    .into(),
+            ),
+            ReaderLifecycleV1::NotStarted,
         );
     }
     let mut command = Command::new(&request.provider.program);
@@ -66,14 +82,27 @@ fn run_provider_session(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("provider could not be started: {error}"))?;
-    let stdin = child.stdin.take().ok_or("provider stdin is unavailable")?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or("provider stdout is unavailable")?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return (
+                Err(format!("provider could not be started: {error}")),
+                ReaderLifecycleV1::NotStarted,
+            )
+        }
+    };
+    let Some(stdin) = child.stdin.take() else {
+        return (
+            Err("provider stdin is unavailable".into()),
+            kill_and_reap(&mut child),
+        );
+    };
+    let Some(stdout) = child.stdout.take() else {
+        return (
+            Err("provider stdout is unavailable".into()),
+            kill_and_reap(&mut child),
+        );
+    };
     let worker_request = request.clone();
     let (sender, receiver) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
@@ -90,41 +119,61 @@ fn run_provider_session(
     let result = match receiver.recv_timeout(timeout) {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
+            return (Err(error), kill_and_reap(&mut child));
         }
         Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return match error {
-                mpsc::RecvTimeoutError::Timeout => {
-                    Err("provider session exceeded its deadline".into())
-                }
-                _ => Err(format!("provider session failed: {error}")),
-            };
+            let lifecycle = kill_and_reap(&mut child);
+            return (
+                match error {
+                    mpsc::RecvTimeoutError::Timeout => {
+                        Err("provider session exceeded its deadline".into())
+                    }
+                    _ => Err(format!("provider session failed: {error}")),
+                },
+                lifecycle,
+            );
         }
     };
     loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(result),
-            Ok(Some(status)) => return Err(format!("provider exited unsuccessfully: {status}")),
+            Ok(Some(status)) if status.success() => return (Ok(result), ReaderLifecycleV1::Reaped),
+            Ok(Some(status)) => {
+                return (
+                    Err(format!("provider exited unsuccessfully: {status}")),
+                    ReaderLifecycleV1::Reaped,
+                )
+            }
             Ok(None) if started.elapsed() < timeout => {
                 std::thread::sleep(
                     Duration::from_millis(10).min(timeout.saturating_sub(started.elapsed())),
                 );
             }
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("provider session exceeded its deadline".into());
+                return (
+                    Err("provider session exceeded its deadline".into()),
+                    kill_and_reap(&mut child),
+                );
             }
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("provider process wait failed: {error}"));
+                return (
+                    Err(format!("provider process wait failed: {error}")),
+                    kill_and_reap(&mut child),
+                );
             }
         }
+    }
+}
+
+fn kill_and_reap(child: &mut std::process::Child) -> ReaderLifecycleV1 {
+    if child.kill().is_err() {
+        return match child.try_wait() {
+            Ok(Some(_)) => ReaderLifecycleV1::Reaped,
+            _ => ReaderLifecycleV1::Unconfirmed,
+        };
+    }
+    match child.wait() {
+        Ok(_) => ReaderLifecycleV1::Reaped,
+        Err(_) => ReaderLifecycleV1::Unconfirmed,
     }
 }
 
@@ -796,6 +845,10 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(!response.valid);
         assert_eq!(
+            response.reader_lifecycle_v1,
+            Some(bliss_playlist_guidance_spi::ReaderLifecycleV1::Reaped)
+        );
+        assert_eq!(
             response.diagnostic,
             "provider session exceeded its deadline"
         );
@@ -819,6 +872,10 @@ mod tests {
         assert!(
             !response.valid,
             "a nonzero provider exit must not be reported as success"
+        );
+        assert_eq!(
+            response.reader_lifecycle_v1,
+            Some(bliss_playlist_guidance_spi::ReaderLifecycleV1::Reaped)
         );
     }
 
@@ -964,6 +1021,10 @@ mod tests {
         });
 
         assert!(response.valid, "{}", response.diagnostic);
+        assert_eq!(
+            response.reader_lifecycle_v1,
+            Some(bliss_playlist_guidance_spi::ReaderLifecycleV1::Reaped)
+        );
         assert_eq!(response.signals.len(), 1);
         assert_eq!(
             response.diagnostics.details.as_ref().unwrap()["log_events_v1"]
