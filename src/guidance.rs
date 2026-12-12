@@ -52,6 +52,14 @@ fn run_provider_session(
     if request.provider.program.is_empty() {
         return Err("provider program is missing".into());
     }
+    if request.provider.resources_v3.is_some()
+        && (request.policy.get("selected_channels").is_none()
+            || !request.provider.resources.is_empty())
+    {
+        return Err(
+            "v3 resources require a v3 session and cannot be mixed with legacy resources".into(),
+        );
+    }
     let mut command = Command::new(&request.provider.program);
     command
         .args(&request.provider.argv)
@@ -99,7 +107,8 @@ fn run_provider_session(
     };
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return Ok(result),
+            Ok(Some(status)) if status.success() => return Ok(result),
+            Ok(Some(status)) => return Err(format!("provider exited unsuccessfully: {status}")),
             Ok(None) if started.elapsed() < timeout => {
                 std::thread::sleep(
                     Duration::from_millis(10).min(timeout.saturating_sub(started.elapsed())),
@@ -156,17 +165,19 @@ fn exchange_session_v3(
         job_id: request.job_id.clone(),
         options: request.provider.options.clone(),
         artifacts: request.provider.artifacts.clone(),
-        resources: request
-            .provider
-            .resources
-            .iter()
-            .map(|resource| V3ResourceDescriptor {
-                kind: resource.kind.clone(),
-                path: resource.path.clone(),
-                access: resource.access.clone(),
-                consistency: V3ResourceConsistency::Live,
-            })
-            .collect(),
+        resources: request.provider.resources_v3.clone().unwrap_or_else(|| {
+            request
+                .provider
+                .resources
+                .iter()
+                .map(|resource| V3ResourceDescriptor {
+                    kind: resource.kind.clone(),
+                    path: resource.path.clone(),
+                    access: resource.access.clone(),
+                    consistency: V3ResourceConsistency::Live,
+                })
+                .collect()
+        }),
         anchors: request
             .anchors
             .iter()
@@ -590,7 +601,9 @@ mod tests {
     fn v3_session_negotiates_provider_defined_channels_and_preserves_observations() {
         let request: GuidanceHostRequestV1 = serde_json::from_value(json!({
             "request_version":"guidance_host_request_v1", "job_id":"mix", "request_id":"r",
-            "deadline_ms":1000, "provider":{"provider_id":"third-party", "program":"unused"},
+            "deadline_ms":1000, "provider":{"provider_id":"third-party", "program":"unused",
+                "resources_v3":[{"kind":"features","path":"/trusted/features.sqlite","access":"read_only",
+                    "consistency":{"kind":"snapshot","generation":"sha256:012345"}}]},
             "policy":{"selected_channels":[{"channel":"personal_rating", "policy":"bounded_influence", "weight":0.7}]},
             "context":{"scope":"global"}, "candidates":[{"candidate_id":"a"}]
         })).unwrap();
@@ -621,6 +634,10 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(requests[0]["spi_version"], 3);
+        assert_eq!(
+            requests[1]["resources"][0]["consistency"],
+            json!({"kind":"snapshot","generation":"sha256:012345"})
+        );
         assert_eq!(
             requests[1]["selected_channels"][0]["channel"],
             "personal_rating"
@@ -753,6 +770,7 @@ mod tests {
                 options: json!({}),
                 artifacts: vec![],
                 resources: vec![],
+                resources_v3: None,
             },
             policy: json!({}),
             anchors: vec![],
@@ -778,6 +796,40 @@ mod tests {
     }
 
     #[test]
+    fn provider_nonzero_exit_after_valid_exchange_is_not_success() {
+        let (program, mut argv) = fixture_provider_command();
+        argv.last_mut().unwrap().push_str("; exit 7");
+        let request: GuidanceHostRequestV1 = serde_json::from_value(json!({
+            "request_version":"guidance_host_request_v1", "job_id":"mix", "request_id":"dstm-candidate-pool",
+            "deadline_ms":5000, "provider":{"provider_id":"library-signals-guidance", "program":program, "argv":argv},
+            "policy":{}, "context":{"scope":"global"}, "candidates":[{"candidate_id":"file:///music/example.flac"}]
+        })).unwrap();
+        let response = score(request);
+        assert!(
+            !response.valid,
+            "a nonzero provider exit must not be reported as success"
+        );
+    }
+
+    #[test]
+    fn refuses_v3_resources_in_legacy_or_ambiguous_envelopes() {
+        let mut value = json!({"request_version":"guidance_host_request_v1", "job_id":"j", "request_id":"r",
+            "deadline_ms":1000, "provider":{"provider_id":"x", "program":"unused",
+                "resources_v3":[{"kind":"features","path":"/trusted/features", "access":"read_only",
+                    "consistency":{"kind":"snapshot","generation":"sha256:abc"}}]},
+            "context":{"scope":"global"},"candidates":[],"policy":{}});
+        let response = score(serde_json::from_value(value.clone()).unwrap());
+        assert!(!response.valid);
+        assert!(response.diagnostic.contains("v3 resources"));
+        value["policy"] = json!({"selected_channels":[]});
+        value["provider"]["resources"] =
+            json!([{"kind":"history","path":"/trusted/history","access":"read_only"}]);
+        let response = score(serde_json::from_value(value).unwrap());
+        assert!(!response.valid);
+        assert!(response.diagnostic.contains("cannot be mixed"));
+    }
+
+    #[test]
     fn selection_trace_preserves_library_signal_observations_and_bounded_contributions() {
         let request = GuidanceHostRequestV1 {
             request_version: "guidance_host_request_v1".into(),
@@ -791,6 +843,7 @@ mod tests {
                 options: json!({}),
                 artifacts: vec![],
                 resources: vec![],
+                resources_v3: None,
             },
             policy: json!({ "playcount_influence": -80 }),
             anchors: vec![],
@@ -877,6 +930,7 @@ mod tests {
                 options: json!({}),
                 artifacts: vec![],
                 resources: vec![],
+                resources_v3: None,
             },
             policy: json!({ "playcount_influence": -80 }),
             anchors: vec![],
@@ -930,6 +984,7 @@ mod tests {
                 options: json!({}),
                 artifacts: vec![],
                 resources: vec![],
+                resources_v3: None,
             },
             policy: json!({}),
             anchors: vec![Anchor {
