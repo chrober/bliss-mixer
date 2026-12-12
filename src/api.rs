@@ -1437,6 +1437,7 @@ pub async fn guidance_score(payload: web::Json<GuidanceHostRequestV1>) -> HttpRe
                 response_version: "guidance_host_response_v1".into(),
                 valid: false,
                 signals: vec![],
+                v3_signals: vec![],
                 diagnostics: bliss_playlist_guidance_spi::Diagnostics::default(),
                 selection_trace: None,
                 diagnostic: format!("native guidance task failed: {error}"),

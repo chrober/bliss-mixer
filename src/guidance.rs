@@ -1,7 +1,7 @@
 use bliss_playlist_guidance_spi::{
     Diagnostics, GuidanceHostRequestV1, GuidanceHostResponseV1, GuidanceRequest, GuidanceResponse,
     GuidanceSignal, SelectionTraceCandidate, SelectionTraceContribution, SelectionTraceV1,
-    SPI_VERSION,
+    V3GuidanceSignal, SPI_VERSION,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -22,11 +22,12 @@ pub fn capabilities() -> Value {
 
 pub fn score(request: GuidanceHostRequestV1) -> GuidanceHostResponseV1 {
     match run_provider_session(&request) {
-        Ok((signals, diagnostics)) => GuidanceHostResponseV1 {
+        Ok((signals, v3_signals, diagnostics)) => GuidanceHostResponseV1 {
             response_version: "guidance_host_response_v1".into(),
             valid: true,
             selection_trace: Some(selection_trace(&request, &signals)),
             signals,
+            v3_signals,
             diagnostics,
             diagnostic: String::new(),
         },
@@ -34,6 +35,7 @@ pub fn score(request: GuidanceHostRequestV1) -> GuidanceHostResponseV1 {
             response_version: "guidance_host_response_v1".into(),
             valid: false,
             signals: vec![],
+            v3_signals: vec![],
             diagnostics: Diagnostics::default(),
             selection_trace: None,
             diagnostic,
@@ -43,7 +45,7 @@ pub fn score(request: GuidanceHostRequestV1) -> GuidanceHostResponseV1 {
 
 fn run_provider_session(
     request: &GuidanceHostRequestV1,
-) -> Result<(Vec<GuidanceSignal>, Diagnostics), String> {
+) -> Result<(Vec<GuidanceSignal>, Vec<V3GuidanceSignal>, Diagnostics), String> {
     if request.request_version != "guidance_host_request_v1" {
         return Err("unsupported guidance host request version".into());
     }
@@ -71,6 +73,7 @@ fn run_provider_session(
             exchange_session_v3(stdin, stdout, &worker_request)
         } else {
             exchange_session(stdin, stdout, &worker_request)
+                .map(|(signals, diagnostics)| (signals, vec![], diagnostics))
         };
         let _ = sender.send(result);
     });
@@ -120,7 +123,7 @@ fn exchange_session_v3(
     mut stdin: impl Write,
     stdout: impl std::io::Read,
     request: &GuidanceHostRequestV1,
-) -> Result<(Vec<GuidanceSignal>, Diagnostics), String> {
+) -> Result<(Vec<GuidanceSignal>, Vec<V3GuidanceSignal>, Diagnostics), String> {
     use bliss_playlist_guidance_spi::{
         V3Anchor, V3Candidate, V3ChannelSelection, V3GuidanceRequest, V3ResourceConsistency,
         V3ResourceDescriptor, V3_PROTOCOL_NAME, V3_SPI_VERSION,
@@ -217,13 +220,6 @@ fn exchange_session_v3(
         .map_err(|error| format!("invalid provider scores: {error}"))?;
     bliss_playlist_guidance_spi::validate_v3_score_exchange(&prepare, &score, &scores, &report)
         .map_err(|error| format!("invalid provider score exchange: {error}"))?;
-    if scores
-        .signals
-        .iter()
-        .any(|signal| !signal.explanations.is_empty())
-    {
-        return Err("v3 structured explanations require a v3 host response".into());
-    }
     let mut diagnostics = scores.diagnostics;
     merge_log_events(&prepared_diagnostics, &mut diagnostics);
     let details = diagnostics
@@ -244,14 +240,12 @@ fn exchange_session_v3(
     let closed: GuidanceResponse = serde_json::from_str(&closed)
         .map_err(|error| format!("invalid closed response: {error}"))?;
     expect_provider(closed, "closed", &request.provider.provider_id)?;
-    Ok((
-        scores
-            .signals
-            .into_iter()
-            .map(|signal| signal.signal)
-            .collect(),
-        diagnostics,
-    ))
+    let v3_signals = scores.signals;
+    let signals = v3_signals
+        .iter()
+        .map(|signal| signal.signal.clone())
+        .collect();
+    Ok((signals, v3_signals, diagnostics))
 }
 
 fn exchange_v3(
@@ -603,13 +597,15 @@ mod tests {
         let transcript = concat!(
             "{\"type\":\"manifest\",\"spi_version\":3,\"provider_id\":\"third-party\",\"provider_version\":\"1\",\"protocol\":\"bliss-guidance-jsonl-v3\",\"capabilities\":[],\"channels\":[{\"channel\":\"personal_rating\",\"scopes\":[\"global\"],\"supported_host_policies\":[\"bounded_influence\"]}]}\n",
             "{\"type\":\"prepared\",\"provider_id\":\"third-party\",\"snapshot_id\":null,\"diagnostics\":{}}\n",
-            "{\"type\":\"scores\",\"provider_id\":\"third-party\",\"request_id\":\"r\",\"signals\":[{\"candidate_id\":\"a\",\"channel\":\"personal_rating\",\"scope\":\"global\",\"score\":0.5,\"confidence\":1.0,\"observation\":{\"rating\":4}}],\"diagnostics\":{}}\n",
+            "{\"type\":\"scores\",\"provider_id\":\"third-party\",\"request_id\":\"r\",\"signals\":[{\"candidate_id\":\"a\",\"channel\":\"personal_rating\",\"scope\":\"global\",\"score\":0.5,\"confidence\":1.0,\"observation\":{\"rating\":4},\"explanations\":[{\"message_key\":\"rating.observed\",\"parameters\":{\"stars\":4}}]}],\"diagnostics\":{}}\n",
             "{\"type\":\"closed\",\"provider_id\":\"third-party\"}\n"
         );
         let mut written = Vec::new();
-        let (signals, diagnostics) =
+        let (signals, v3_signals, diagnostics) =
             exchange_session_v3(&mut written, transcript.as_bytes(), &request).unwrap();
         assert_eq!(signals[0].observation.as_ref().unwrap()["rating"], 4);
+        assert_eq!(v3_signals[0].explanations[0].message_key, "rating.observed");
+        assert_eq!(v3_signals[0].explanations[0].parameters["stars"], 4);
         assert_eq!(
             diagnostics.details.unwrap()["guidance_v3_negotiation"]["provider_id"],
             "third-party"

@@ -30,6 +30,6 @@ rayon = "1.11.0"
 num_cpus = "1.13.0"
 bliss-audio = { git = "https://github.com/Polochon-street/bliss-rs.git", rev = "010a5dcb111242eda2113834fd2b288605dd1ce7", default-features = false }
 bliss-mixer-core = { git = "https://github.com/chrober/bliss-mixer-core.git", rev = "1aa5bbb" }
-bliss-playlist-guidance-spi = { git = "https://github.com/chrober/bliss-playlist-guidance-spi.git", rev = "351e6a7" }
+bliss-playlist-guidance-spi = { git = "https://github.com/chrober/bliss-playlist-guidance-spi.git", rev = "f1c8687" }
 ndarray = "0.16.1"
 strum = "0.27.1"
