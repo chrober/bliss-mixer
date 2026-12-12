@@ -603,7 +603,10 @@ mod tests {
             "request_version":"guidance_host_request_v1", "job_id":"mix", "request_id":"r",
             "deadline_ms":1000, "provider":{"provider_id":"third-party", "program":"unused",
                 "resources_v3":[{"kind":"features","path":"/trusted/features.sqlite","access":"read_only",
-                    "consistency":{"kind":"snapshot","generation":"sha256:012345"}}]},
+                    "consistency":{"kind":"snapshot","generation":"sha256:012345"}},
+                    {"kind":"catalog","path":"/trusted/catalog","access":"read_only",
+                    "consistency":{"kind":"generation_guard","generation":"revision-42"}},
+                    {"kind":"history","path":"/trusted/history","access":"read_only","consistency":{"kind":"live"}}]},
             "policy":{"selected_channels":[{"channel":"personal_rating", "policy":"bounded_influence", "weight":0.7}]},
             "context":{"scope":"global"}, "candidates":[{"candidate_id":"a"}]
         })).unwrap();
@@ -637,6 +640,14 @@ mod tests {
         assert_eq!(
             requests[1]["resources"][0]["consistency"],
             json!({"kind":"snapshot","generation":"sha256:012345"})
+        );
+        assert_eq!(
+            requests[1]["resources"][1]["consistency"],
+            json!({"kind":"generation_guard","generation":"revision-42"})
+        );
+        assert_eq!(
+            requests[1]["resources"][2]["consistency"],
+            json!({"kind":"live"})
         );
         assert_eq!(
             requests[1]["selected_channels"][0]["channel"],
