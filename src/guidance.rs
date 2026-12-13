@@ -751,6 +751,43 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_reader_survives_http_envelope_and_reports_reaped() {
+        actix_web::rt::System::new("snapshot-http-test").block_on(async {
+            use actix_web::{test, web, App};
+            let directory = std::env::temp_dir()
+                .join(format!("mixer-snapshot-http-{}", std::process::id()));
+            std::fs::create_dir(&directory).unwrap();
+            let snapshot = directory.join("snapshot");
+            let marker = directory.join("closed");
+            std::fs::write(&snapshot, b"abc").unwrap();
+            let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/snapshot_reader.py");
+            let payload = json!({
+                "request_version":"guidance_host_request_v1", "job_id":"mix", "request_id":"r",
+                "deadline_ms":5000, "provider":{"provider_id":"snapshot-fixture", "program":"python",
+                    "argv":[fixture,marker], "resources_v3":[{"kind":"features","path":snapshot,
+                        "access":"read_only", "consistency":{"kind":"snapshot",
+                        "generation":"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}}]},
+                "policy":{"selected_channels":[{"channel":"rating","policy":"bounded_influence","weight":0.7}]},
+                "context":{"scope":"global"}, "candidates":[{"candidate_id":"a"}]
+            });
+            let mut app = test::init_service(
+                App::new().route("/api/guidance/score", web::post().to(crate::api::guidance_score)),
+            ).await;
+            let request = test::TestRequest::post().uri("/api/guidance/score")
+                .set_json(&payload).to_request();
+            let response: GuidanceHostResponseV1 = test::read_response_json(&mut app, request).await;
+            assert!(response.valid, "{}", response.diagnostic);
+            assert_eq!(response.reader_lifecycle_v1, Some(ReaderLifecycleV1::Reaped));
+            assert_eq!(response.signals.len(), 1);
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), "reader closed");
+            std::fs::remove_file(marker).unwrap();
+            std::fs::remove_file(snapshot).unwrap();
+            std::fs::remove_dir(directory).unwrap();
+        });
+    }
+
+    #[test]
     #[ignore = "requires BLISS_V3_LIBRARY_SIGNALS pointing to the separately built v3 provider"]
     fn v3_session_scores_real_library_signals_provider() {
         let provider = std::env::var("BLISS_V3_LIBRARY_SIGNALS").unwrap();
