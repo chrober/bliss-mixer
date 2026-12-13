@@ -762,7 +762,7 @@ mod tests {
             std::fs::write(&snapshot, b"abc").unwrap();
             let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/snapshot_reader.py");
-            let payload = json!({
+            let mut payload = json!({
                 "request_version":"guidance_host_request_v1", "job_id":"mix", "request_id":"r",
                 "deadline_ms":5000, "provider":{"provider_id":"snapshot-fixture", "program":"python",
                     "argv":[fixture,marker], "resources_v3":[{"kind":"features","path":snapshot,
@@ -774,14 +774,20 @@ mod tests {
             let mut app = test::init_service(
                 App::new().route("/api/guidance/score", web::post().to(crate::api::guidance_score)),
             ).await;
-            let request = test::TestRequest::post().uri("/api/guidance/score")
-                .set_json(&payload).to_request();
-            let response: GuidanceHostResponseV1 = test::read_response_json(&mut app, request).await;
-            assert!(response.valid, "{}", response.diagnostic);
-            assert_eq!(response.reader_lifecycle_v1, Some(ReaderLifecycleV1::Reaped));
-            assert_eq!(response.signals.len(), 1);
-            assert_eq!(std::fs::read_to_string(&marker).unwrap(), "reader closed");
-            std::fs::remove_file(marker).unwrap();
+            for (weight, expected) in [(0.7, 0.35), (-0.6, -0.3), (0.0, 0.0)] {
+                payload["policy"]["selected_channels"][0]["weight"] = json!(weight);
+                let request = test::TestRequest::post().uri("/api/guidance/score")
+                    .set_json(&payload).to_request();
+                let response: GuidanceHostResponseV1 = test::read_response_json(&mut app, request).await;
+                assert!(response.valid, "{}", response.diagnostic);
+                assert_eq!(response.reader_lifecycle_v1, Some(ReaderLifecycleV1::Reaped));
+                assert_eq!(response.signals.len(), 1);
+                let trace = response.selection_trace.unwrap();
+                assert_eq!(trace.candidates[0].guidance.len(), 1);
+                assert!((trace.candidates[0].guidance[0].contribution - expected).abs() < 1e-12);
+                assert_eq!(std::fs::read_to_string(&marker).unwrap(), "reader closed");
+                std::fs::remove_file(&marker).unwrap();
+            }
             std::fs::remove_file(snapshot).unwrap();
             std::fs::remove_dir(directory).unwrap();
         });
