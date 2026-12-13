@@ -788,6 +788,19 @@ mod tests {
                 assert_eq!(std::fs::read_to_string(&marker).unwrap(), "reader closed");
                 std::fs::remove_file(&marker).unwrap();
             }
+            for consistency in [
+                json!({"kind":"snapshot","generation":"sha256:wrong"}),
+                json!({"kind":"live"}),
+            ] {
+                payload["provider"]["resources_v3"][0]["consistency"] = consistency;
+                let request = test::TestRequest::post().uri("/api/guidance/score")
+                    .set_json(&payload).to_request();
+                let response: GuidanceHostResponseV1 = test::read_response_json(&mut app, request).await;
+                assert!(!response.valid);
+                assert!(response.signals.is_empty());
+                assert_eq!(response.reader_lifecycle_v1, Some(ReaderLifecycleV1::Reaped));
+                assert!(!marker.exists());
+            }
             std::fs::remove_file(snapshot).unwrap();
             std::fs::remove_dir(directory).unwrap();
         });
