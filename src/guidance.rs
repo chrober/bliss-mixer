@@ -4,7 +4,7 @@ use bliss_playlist_guidance_spi::{
     SelectionTraceV1, V3GuidanceSignal, SPI_VERSION,
 };
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -192,7 +192,7 @@ fn exchange_session_v3(
         protocol: V3_PROTOCOL_NAME.into(),
         supported_scopes: vec!["global".into(), "edge".into()],
         supported_host_policies: vec!["bounded_influence".into()],
-        preparation_capabilities: vec![],
+        preparation_capabilities: vec!["bounded_score_batches_v1".into()],
         aggregation_capabilities: vec!["bounded_signal_families_v1".into()],
     };
     let manifest_line = exchange_v3(&mut stdin, &mut stdout, &describe)?;
@@ -201,6 +201,14 @@ fn exchange_session_v3(
         &request.provider.provider_id,
     )
     .map_err(|error| format!("invalid provider manifest: {error}"))?;
+    let mut candidate_ids = BTreeSet::new();
+    if request
+        .candidates
+        .iter()
+        .any(|candidate| !candidate_ids.insert(&candidate.candidate_id))
+    {
+        return Err("duplicate candidate identity across score batches".into());
+    }
     let selected_channels: Vec<V3ChannelSelection> = serde_json::from_value(
         request
             .policy
@@ -261,26 +269,54 @@ fn exchange_session_v3(
         } if provider_id == request.provider.provider_id => diagnostics,
         _ => return Err("provider did not return matching prepared".into()),
     };
-    let score = V3GuidanceRequest::Score {
-        spi_version: V3_SPI_VERSION,
-        request_id: request.request_id.clone(),
-        context: request.context.clone(),
-        candidates: request
-            .candidates
-            .iter()
-            .cloned()
-            .map(|candidate| V3Candidate {
-                candidate,
-                identities: vec![],
-            })
-            .collect(),
+    let limit = manifest
+        .max_candidates_per_score
+        .map(|limit| limit.get() as usize)
+        .unwrap_or_else(|| request.candidates.len().max(1));
+    let batches: Vec<&[_]> = if request.candidates.is_empty() {
+        vec![&[]]
+    } else {
+        request.candidates.chunks(limit).collect()
     };
-    let scores = exchange_v3(&mut stdin, &mut stdout, &score)?;
-    let scores = bliss_playlist_guidance_spi::decode_v3_scores(&scores)
-        .map_err(|error| format!("invalid provider scores: {error}"))?;
-    bliss_playlist_guidance_spi::validate_v3_score_exchange(&prepare, &score, &scores, &report)
-        .map_err(|error| format!("invalid provider score exchange: {error}"))?;
-    let mut diagnostics = scores.diagnostics;
+    let mut all_signals = Vec::new();
+    let mut diagnostics = None::<Diagnostics>;
+    for (index, candidates) in batches.iter().enumerate() {
+        let score = V3GuidanceRequest::Score {
+            spi_version: V3_SPI_VERSION,
+            request_id: if index == 0 {
+                request.request_id.clone()
+            } else {
+                format!("{}-batch-{}", request.request_id, index + 1)
+            },
+            context: request.context.clone(),
+            candidates: candidates
+                .iter()
+                .cloned()
+                .map(|candidate| V3Candidate {
+                    candidate,
+                    identities: vec![],
+                })
+                .collect(),
+        };
+        let response = exchange_v3(&mut stdin, &mut stdout, &score)?;
+        let scores = bliss_playlist_guidance_spi::decode_v3_scores(&response)
+            .map_err(|error| format!("invalid provider scores: {error}"))?;
+        bliss_playlist_guidance_spi::validate_v3_score_exchange(&prepare, &score, &scores, &report)
+            .map_err(|error| format!("invalid provider score exchange: {error}"))?;
+        if let Some(combined) = diagnostics.as_mut() {
+            combined.request_count = combined
+                .request_count
+                .saturating_add(scores.diagnostics.request_count);
+            combined.failure_count = combined
+                .failure_count
+                .saturating_add(scores.diagnostics.failure_count);
+            merge_log_events(&scores.diagnostics, combined);
+        } else {
+            diagnostics = Some(scores.diagnostics);
+        }
+        all_signals.extend(scores.signals);
+    }
+    let mut diagnostics = diagnostics.unwrap_or_default();
     merge_log_events(&prepared_diagnostics, &mut diagnostics);
     let details = diagnostics
         .details
@@ -300,7 +336,7 @@ fn exchange_session_v3(
     let closed: GuidanceResponse = serde_json::from_str(&closed)
         .map_err(|error| format!("invalid closed response: {error}"))?;
     expect_provider(closed, "closed", &request.provider.provider_id)?;
-    let v3_signals = scores.signals;
+    let v3_signals = all_signals;
     let signals = v3_signals
         .iter()
         .map(|signal| signal.signal.clone())
@@ -644,6 +680,57 @@ mod tests {
     #[test]
     fn capability_metadata_identifies_bounded_signal_family_support() {
         assert_eq!(super::capabilities()["bounded_signal_families_v1"], true);
+    }
+
+    #[test]
+    fn v3_batches_candidate_cohort_in_one_prepared_session() {
+        let candidates: Vec<Value> = (0..201)
+            .map(|i| json!({"candidate_id":format!("c{i:03}")}))
+            .collect();
+        let request: GuidanceHostRequestV1 = serde_json::from_value(json!({
+            "request_version":"guidance_host_request_v1", "job_id":"mix", "request_id":"r",
+            "deadline_ms":1000, "provider":{"provider_id":"bounded-provider", "program":"unused"},
+            "policy":{"selected_channels":[{"channel":"rating", "policy":"bounded_influence", "weight":0.7}]},
+            "context":{"scope":"global"}, "candidates":candidates
+        })).unwrap();
+        let transcript = concat!(
+            "{\"type\":\"manifest\",\"spi_version\":3,\"provider_id\":\"bounded-provider\",\"provider_version\":\"1\",\"protocol\":\"bliss-guidance-jsonl-v3\",\"capabilities\":[],\"max_candidates_per_score\":200,\"channels\":[{\"channel\":\"rating\",\"scopes\":[\"global\"],\"supported_host_policies\":[\"bounded_influence\"],\"required_capabilities\":[\"bounded_score_batches_v1\"]}]}\n",
+            "{\"type\":\"prepared\",\"provider_id\":\"bounded-provider\",\"diagnostics\":{}}\n",
+            "{\"type\":\"scores\",\"provider_id\":\"bounded-provider\",\"request_id\":\"r\",\"signals\":[{\"candidate_id\":\"c000\",\"channel\":\"rating\",\"scope\":\"global\",\"score\":0.5,\"confidence\":1.0}],\"diagnostics\":{}}\n",
+            "{\"type\":\"scores\",\"provider_id\":\"bounded-provider\",\"request_id\":\"r-batch-2\",\"signals\":[{\"candidate_id\":\"c200\",\"channel\":\"rating\",\"scope\":\"global\",\"score\":0.7,\"confidence\":1.0}],\"diagnostics\":{}}\n",
+            "{\"type\":\"closed\",\"provider_id\":\"bounded-provider\"}\n"
+        );
+        let mut written = Vec::new();
+        let (signals, _, _) =
+            exchange_session_v3(&mut written, transcript.as_bytes(), &request).unwrap();
+        assert_eq!(
+            signals
+                .iter()
+                .map(|s| s.candidate_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c000", "c200"]
+        );
+        let wire: Vec<Value> = String::from_utf8(written)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(wire.iter().filter(|v| v["type"] == "prepare").count(), 1);
+        let scores: Vec<_> = wire.iter().filter(|v| v["type"] == "score").collect();
+        assert_eq!(scores.len(), 2);
+        assert_eq!(scores[0]["candidates"].as_array().unwrap().len(), 200);
+        assert_eq!(scores[1]["candidates"][0]["candidate_id"], "c200");
+        let invalid = transcript.replace("\"candidate_id\":\"c200\"", "\"candidate_id\":\"c000\"");
+        assert!(
+            exchange_session_v3(&mut Vec::new(), invalid.as_bytes(), &request).is_err(),
+            "a later batch cannot return a candidate from another batch"
+        );
+        let mut duplicate = request.clone();
+        duplicate.candidates[200] = duplicate.candidates[0].clone();
+        assert!(
+            exchange_session_v3(&mut Vec::new(), invalid.as_bytes(), &duplicate).is_err(),
+            "duplicate candidate IDs must not evade validation across batch boundaries"
+        );
     }
 
     #[test]
