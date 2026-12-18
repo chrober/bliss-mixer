@@ -1067,6 +1067,71 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    #[test]
+    #[ignore = "requires BLISS_V3_LASTFM and a dummy BLISS_GUIDANCE_LASTFM_API_KEY"]
+    fn v3_session_scores_real_lastfm_direct_artist_response() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let provider = std::env::var("BLISS_V3_LASTFM").unwrap();
+        assert_eq!(
+            std::env::var("BLISS_GUIDANCE_LASTFM_API_KEY").unwrap(),
+            "test-key"
+        );
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}", server.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            loop {
+                match server.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut request = [0; 8192];
+                        let length = stream.read(&mut request).unwrap();
+                        assert!(String::from_utf8_lossy(&request[..length])
+                            .contains("artist.getSimilar"));
+                        let body = r#"{"similarartists":{"artist":[{"name":"Related Artist","mbid":"related-artist","match":"0.8"}]}}"#;
+                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+                        break;
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(10))
+                    }
+                    Err(error) => panic!("mock Last.fm server: {}", error),
+                }
+            }
+        });
+        let dir =
+            std::env::temp_dir().join(format!("mixer-v3-direct-lastfm-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let request: GuidanceHostRequestV1 = serde_json::from_value(json!({
+            "request_version":"guidance_host_request_v1", "job_id":"mix", "request_id":"r", "deadline_ms":10000,
+            "provider":{"provider_id":"lastfm-guidance","program":provider,
+                "options":{"acquisition_mode":"direct","api_endpoint":endpoint,
+                    "store_path":dir.join("lastfm.sqlite"),"request_deadline_ms":5000,"max_concurrent_requests":1},
+                "artifacts":[],"resources":[]},
+            "policy":{"selected_channels":[{"channel":"lastfm_artist","policy":"bounded_influence","weight":0.5}]},
+            "anchors":[{"anchor_id":"seed","candidate_id":"seed","artist":"Seed Artist","artist_mbids":["seed-artist"]}],
+            "context":{"scope":"global","context_track_ids":["seed"]},
+            "candidates":[{"candidate_id":"candidate","artist":"Related Artist","artist_mbids":["related-artist"]}]
+        })).unwrap();
+        let response = score(request);
+        worker.join().unwrap();
+        assert!(response.valid, "{}", response.diagnostic);
+        assert_eq!(response.signals.len(), 1);
+        assert_eq!(response.signals[0].channel, "lastfm_artist");
+        assert!(response.selection_trace.unwrap().candidates[0].guidance[0].contribution > 0.0);
+        for attempt in 0..100 {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => break,
+                Err(error) if attempt == 99 => panic!("temporary cleanup failed: {}", error),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
+    }
+
     #[cfg(windows)]
     fn fixture_provider_command() -> (String, Vec<String>) {
         let manifest = r#"{"type":"manifest","spi_version":2,"provider_id":"library-signals-guidance","provider_version":"fixture","protocol":"bliss-guidance-jsonl-v2","capabilities":["global_candidate_guidance"],"channels":[]}"#;
