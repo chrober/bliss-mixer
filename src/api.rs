@@ -1425,6 +1425,14 @@ pub async fn list(req: HttpRequest, payload: web::Json<ListParams>) -> impl Resp
     http_resp.body(resp)
 }
 
+/// The request contains a full admitted cohort even when native scoring is batched.
+/// Bound the endpoint separately rather than increasing other API limits.
+pub fn guidance_score_resource() -> actix_web::Resource {
+    web::resource("/api/guidance/score")
+        .app_data(web::JsonConfig::default().limit(2 * 1024 * 1024))
+        .route(web::post().to(guidance_score))
+}
+
 /// Runs one trusted, bounded provider session for an already Bliss-qualified
 /// DSTM candidate batch. The caller falls back to Bliss-only results when the
 /// returned `valid` flag is false.

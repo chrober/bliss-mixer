@@ -968,6 +968,48 @@ mod tests {
     }
 
     #[test]
+    fn guidance_http_accepts_large_cohort_but_rejects_oversized_envelope() {
+        actix_web::rt::System::new("large-guidance-http-test").block_on(async {
+            use actix_web::{test, App};
+            let directory = std::env::temp_dir().join(format!("mixer-large-guidance-{}", std::process::id()));
+            std::fs::create_dir(&directory).unwrap();
+            let snapshot = directory.join("snapshot");
+            let marker = directory.join("closed");
+            std::fs::write(&snapshot, b"abc").unwrap();
+            let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/snapshot_reader.py");
+            let candidates: Vec<Value> = (0..401).map(|i| json!({
+                "candidate_id":format!("candidate-{i}"), "title":"x".repeat(200)
+            })).collect();
+            let mut payload = json!({
+                "request_version":"guidance_host_request_v1", "job_id":"mix", "request_id":"r",
+                "deadline_ms":10000, "provider":{"provider_id":"snapshot-fixture", "program":"python",
+                    "argv":[fixture,marker], "resources_v3":[{"kind":"features","path":snapshot,
+                        "access":"read_only", "consistency":{"kind":"snapshot",
+                        "generation":"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}}]},
+                "policy":{"selected_channels":[{"channel":"rating","policy":"bounded_influence","weight":0.0}]},
+                "context":{"scope":"global"}, "candidates":candidates
+            });
+            assert!(serde_json::to_vec(&payload).unwrap().len() > 32 * 1024);
+            let mut app = test::init_service(App::new().service(crate::api::guidance_score_resource())).await;
+            let request = test::TestRequest::post().uri("/api/guidance/score").set_json(&payload).to_request();
+            let response = test::call_service(&mut app, request).await;
+            assert_eq!(response.status(), actix_web::http::StatusCode::OK);
+            let response: GuidanceHostResponseV1 = test::read_body_json(response).await;
+            assert!(response.valid, "{}", response.diagnostic);
+            assert_eq!(response.signals.len(), 401);
+            assert_eq!(response.reader_lifecycle_v1, Some(ReaderLifecycleV1::Reaped));
+            std::fs::remove_file(&marker).unwrap();
+            payload["candidates"][0]["title"] = json!("x".repeat(2 * 1024 * 1024));
+            let request = test::TestRequest::post().uri("/api/guidance/score").set_json(&payload).to_request();
+            let response = test::call_service(&mut app, request).await;
+            assert_eq!(response.status(), actix_web::http::StatusCode::PAYLOAD_TOO_LARGE);
+            assert!(!marker.exists(), "oversized request must not launch a reader");
+            std::fs::remove_file(snapshot).unwrap();
+            std::fs::remove_dir(directory).unwrap();
+        });
+    }
+
+    #[test]
     #[ignore = "requires BLISS_V3_LIBRARY_SIGNALS pointing to the separately built v3 provider"]
     fn v3_session_scores_real_library_signals_provider() {
         let provider = std::env::var("BLISS_V3_LIBRARY_SIGNALS").unwrap();
