@@ -1288,9 +1288,9 @@ mod tests {
             request_version: "guidance_host_request_v1".into(),
             job_id: "mix-42".into(),
             request_id: "dstm-candidate-pool".into(),
-            // Windows CI can take more than 500 ms merely to start PowerShell;
-            // this test verifies the protocol exchange, not the production deadline.
-            deadline_ms: 5_000,
+            // This protocol test is not a deadline test. Windows CI can take
+            // several seconds to start PowerShell under parallel test load.
+            deadline_ms: 20_000,
             provider: GuidanceProviderConfig {
                 provider_id: "library-signals-guidance".into(),
                 program,
