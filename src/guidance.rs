@@ -15,6 +15,10 @@ const LOG_EVENTS_KEY: &str = "log_events_v1";
 const LOG_EVENT_VERSION: &str = "guidance_log_event_v1";
 const MAX_LOG_EVENTS: usize = 64;
 const MAX_LOG_EVENT_BYTES: usize = 16 * 1024;
+// Additional score-batch diagnostics are bounded independently of log events;
+// the response reports how many batch records did not fit.
+const MAX_BATCH_DIAGNOSTICS: usize = 64;
+const MAX_BATCH_DIAGNOSTIC_BYTES: usize = 256 * 1024;
 
 pub fn capabilities() -> Value {
     serde_json::json!({ "bounded_signal_families_v1": true })
@@ -280,6 +284,9 @@ fn exchange_session_v3(
     };
     let mut all_signals = Vec::new();
     let mut diagnostics = None::<Diagnostics>;
+    let mut batch_details = Vec::new();
+    let mut batch_detail_bytes = 0usize;
+    let mut omitted_details = 0usize;
     for (index, candidates) in batches.iter().enumerate() {
         let score = V3GuidanceRequest::Score {
             spi_version: V3_SPI_VERSION,
@@ -303,6 +310,21 @@ fn exchange_session_v3(
             .map_err(|error| format!("invalid provider scores: {error}"))?;
         bliss_playlist_guidance_spi::validate_v3_score_exchange(&prepare, &score, &scores, &report)
             .map_err(|error| format!("invalid provider score exchange: {error}"))?;
+        if batches.len() > 1 {
+            let record =
+                serde_json::json!({"batch_index": index + 1, "diagnostics": scores.diagnostics});
+            let bytes = serde_json::to_vec(&record)
+                .map_err(|error| error.to_string())?
+                .len();
+            if batch_details.len() < MAX_BATCH_DIAGNOSTICS
+                && bytes <= MAX_BATCH_DIAGNOSTIC_BYTES.saturating_sub(batch_detail_bytes)
+            {
+                batch_detail_bytes += bytes;
+                batch_details.push(record);
+            } else {
+                omitted_details += 1;
+            }
+        }
         if let Some(combined) = diagnostics.as_mut() {
             combined.request_count = combined
                 .request_count
@@ -310,7 +332,7 @@ fn exchange_session_v3(
             combined.failure_count = combined
                 .failure_count
                 .saturating_add(scores.diagnostics.failure_count);
-            merge_log_events(&scores.diagnostics, combined);
+            append_log_events(&scores.diagnostics, combined);
         } else {
             diagnostics = Some(scores.diagnostics);
         }
@@ -323,6 +345,10 @@ fn exchange_session_v3(
         .get_or_insert_with(|| serde_json::json!({}));
     if !details.is_object() {
         *details = serde_json::json!({"provider_details": details.clone()});
+    }
+    if batches.len() > 1 {
+        details["guidance_score_batches_v1"] = Value::Array(batch_details);
+        details["guidance_score_batches_omitted_v1"] = serde_json::json!(omitted_details);
     }
     details["guidance_v3_negotiation"] = serde_json::to_value(&report)
         .map_err(|error| format!("cannot serialize guidance negotiation report: {error}"))?;
@@ -469,6 +495,19 @@ fn exchange_session(
         &request.provider.provider_id,
     )?;
     Ok((signals, diagnostics))
+}
+
+fn append_log_events(source: &Diagnostics, target: &mut Diagnostics) {
+    let mut events = extract_log_events(target);
+    events.extend(extract_log_events(source));
+    events.truncate(MAX_LOG_EVENTS);
+    if !events.is_empty() {
+        let details = target.details.get_or_insert_with(|| serde_json::json!({}));
+        if !details.is_object() {
+            *details = serde_json::json!({"provider_details": details.clone()});
+        }
+        details[LOG_EVENTS_KEY] = Value::Array(events);
+    }
 }
 
 fn merge_log_events(source: &Diagnostics, target: &mut Diagnostics) {
@@ -696,13 +735,43 @@ mod tests {
         let transcript = concat!(
             "{\"type\":\"manifest\",\"spi_version\":3,\"provider_id\":\"bounded-provider\",\"provider_version\":\"1\",\"protocol\":\"bliss-guidance-jsonl-v3\",\"capabilities\":[],\"max_candidates_per_score\":200,\"channels\":[{\"channel\":\"rating\",\"scopes\":[\"global\"],\"supported_host_policies\":[\"bounded_influence\"],\"required_capabilities\":[\"bounded_score_batches_v1\"]}]}\n",
             "{\"type\":\"prepared\",\"provider_id\":\"bounded-provider\",\"diagnostics\":{}}\n",
-            "{\"type\":\"scores\",\"provider_id\":\"bounded-provider\",\"request_id\":\"r\",\"signals\":[{\"candidate_id\":\"c000\",\"channel\":\"rating\",\"scope\":\"global\",\"score\":0.5,\"confidence\":1.0}],\"diagnostics\":{}}\n",
-            "{\"type\":\"scores\",\"provider_id\":\"bounded-provider\",\"request_id\":\"r-batch-2\",\"signals\":[{\"candidate_id\":\"c200\",\"channel\":\"rating\",\"scope\":\"global\",\"score\":0.7,\"confidence\":1.0}],\"diagnostics\":{}}\n",
+            "{\"type\":\"scores\",\"provider_id\":\"bounded-provider\",\"request_id\":\"r\",\"signals\":[{\"candidate_id\":\"c000\",\"channel\":\"rating\",\"scope\":\"global\",\"score\":0.5,\"confidence\":1.0}],\"diagnostics\":{\"request_count\":1,\"details\":{\"batch_marker\":\"first\",\"log_events_v1\":[{\"event_version\":\"guidance_log_event_v1\",\"event\":\"first\"}]}}}\n",
+            "{\"type\":\"scores\",\"provider_id\":\"bounded-provider\",\"request_id\":\"r-batch-2\",\"signals\":[{\"candidate_id\":\"c200\",\"channel\":\"rating\",\"scope\":\"global\",\"score\":0.7,\"confidence\":1.0}],\"diagnostics\":{\"request_count\":2,\"details\":{\"batch_marker\":\"second\",\"log_events_v1\":[{\"event_version\":\"guidance_log_event_v1\",\"event\":\"second\"}]}}}\n",
             "{\"type\":\"closed\",\"provider_id\":\"bounded-provider\"}\n"
         );
         let mut written = Vec::new();
-        let (signals, _, _) =
+        let (signals, _, diagnostics) =
             exchange_session_v3(&mut written, transcript.as_bytes(), &request).unwrap();
+        assert_eq!(diagnostics.request_count, 3);
+        let details = diagnostics.details.unwrap();
+        assert_eq!(
+            details["guidance_score_batches_v1"][0]["diagnostics"]["details"]["batch_marker"],
+            "first"
+        );
+        assert_eq!(
+            details["guidance_score_batches_v1"][1]["diagnostics"]["details"]["batch_marker"],
+            "second"
+        );
+        assert_eq!(details["log_events_v1"][0]["event"], "first");
+        assert_eq!(details["log_events_v1"][1]["event"], "second");
+        let oversized = transcript.replace(
+            "\"batch_marker\":\"second\"",
+            &format!(
+                "\"batch_marker\":\"{}\"",
+                "x".repeat(MAX_BATCH_DIAGNOSTIC_BYTES + 1)
+            ),
+        );
+        let (_, _, bounded) =
+            exchange_session_v3(&mut Vec::new(), oversized.as_bytes(), &request).unwrap();
+        let bounded = bounded.details.unwrap();
+        assert_eq!(bounded["guidance_score_batches_omitted_v1"], 1);
+        assert_eq!(
+            bounded["guidance_score_batches_v1"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(
             signals
                 .iter()
@@ -758,9 +827,14 @@ mod tests {
         assert_eq!(signals[0].observation.as_ref().unwrap()["rating"], 4);
         assert_eq!(v3_signals[0].explanations[0].message_key, "rating.observed");
         assert_eq!(v3_signals[0].explanations[0].parameters["stars"], 4);
+        let details = diagnostics.details.unwrap();
         assert_eq!(
-            diagnostics.details.unwrap()["guidance_v3_negotiation"]["provider_id"],
+            details["guidance_v3_negotiation"]["provider_id"],
             "third-party"
+        );
+        assert!(
+            details.get("guidance_score_batches_v1").is_none(),
+            "single-batch diagnostic format remains unchanged"
         );
         assert!(
             (selection_trace(&request, &signals).candidates[0].guidance[0].contribution - 0.35)
