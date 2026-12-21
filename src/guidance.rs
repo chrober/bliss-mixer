@@ -211,10 +211,8 @@ fn exchange_session_v3(
     {
         return Err("observation-only guidance must have zero weights".into());
     }
-    let mut supported_policies = vec!["bounded_influence".into()];
-    if observation_only {
-        supported_policies.push("target_share".into());
-    }
+    // The caller applies pool-dependent target-share selection after scoring.
+    let supported_policies = vec!["bounded_influence".into(), "target_share".into()];
     let describe = V3GuidanceRequest::Describe {
         spi_version: V3_SPI_VERSION,
         protocol: V3_PROTOCOL_NAME.into(),
@@ -679,6 +677,20 @@ fn contribution(policy: &Value, signal: &GuidanceSignal) -> f64 {
 }
 
 fn influence(policy: &Value, signal: &GuidanceSignal) -> f64 {
+    if policy
+        .get("selected_channels")
+        .and_then(Value::as_array)
+        .and_then(|channels| {
+            channels.iter().find(|entry| {
+                entry.get("channel").and_then(Value::as_str) == Some(signal.channel.as_str())
+            })
+        })
+        .and_then(|entry| entry.get("policy"))
+        .and_then(Value::as_str)
+        == Some("target_share")
+    {
+        return 0.0;
+    }
     if let Some(weight) = policy
         .get("selected_channels")
         .and_then(Value::as_array)
@@ -859,8 +871,15 @@ mod tests {
         );
         let mut active_request = request.clone();
         active_request.policy["observation_only"] = json!(false);
-        assert!(
-            exchange_session_v3(&mut Vec::new(), transcript.as_bytes(), &active_request).is_err()
+        active_request.policy["selected_channels"][0]["weight"] = json!(0.75);
+        let (active_signals, _, _) =
+            exchange_session_v3(&mut Vec::new(), transcript.as_bytes(), &active_request).unwrap();
+        assert_eq!(active_signals[0].score, 0.8);
+        assert_eq!(
+            selection_trace(&active_request, &active_signals).candidates[0].guidance[0]
+                .contribution,
+            0.0,
+            "pool-dependent target share is not a per-candidate bounded contribution"
         );
     }
 
