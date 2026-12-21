@@ -960,6 +960,17 @@ mod tests {
         assert_eq!(response.signals.len(), 1);
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "reader closed");
         std::fs::remove_file(&marker).unwrap();
+        value["policy"] = json!({"observation_only":true,"selected_channels":[
+            {"channel":"rating","policy":"target_share","weight":0.0,"target_percent":75}]});
+        let observed = score(serde_json::from_value(value.clone()).unwrap());
+        assert!(observed.valid, "{}", observed.diagnostic);
+        assert_eq!(observed.signals[0].score, 0.5);
+        assert_eq!(
+            observed.reader_lifecycle_v1,
+            Some(ReaderLifecycleV1::Reaped)
+        );
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "reader closed");
+        std::fs::remove_file(&marker).unwrap();
         value["provider"]["resources_v3"][0]["consistency"]["generation"] = json!("sha256:wrong");
         let response = score(serde_json::from_value(value).unwrap());
         assert!(!response.valid);
