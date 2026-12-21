@@ -191,11 +191,35 @@ fn exchange_session_v3(
         V3ResourceDescriptor, V3_PROTOCOL_NAME, V3_SPI_VERSION,
     };
     let mut stdout = BufReader::new(stdout);
+    let selected_channels: Vec<V3ChannelSelection> = serde_json::from_value(
+        request
+            .policy
+            .get("selected_channels")
+            .cloned()
+            .ok_or("missing channel selection")?,
+    )
+    .map_err(|error| format!("invalid channel selection: {error}"))?;
+    let observation_only = request
+        .policy
+        .get("observation_only")
+        .and_then(Value::as_bool)
+        == Some(true);
+    if observation_only
+        && selected_channels
+            .iter()
+            .any(|channel| channel.weight != 0.0)
+    {
+        return Err("observation-only guidance must have zero weights".into());
+    }
+    let mut supported_policies = vec!["bounded_influence".into()];
+    if observation_only {
+        supported_policies.push("target_share".into());
+    }
     let describe = V3GuidanceRequest::Describe {
         spi_version: V3_SPI_VERSION,
         protocol: V3_PROTOCOL_NAME.into(),
         supported_scopes: vec!["global".into(), "edge".into()],
-        supported_host_policies: vec!["bounded_influence".into()],
+        supported_host_policies: supported_policies,
         preparation_capabilities: vec!["bounded_score_batches_v1".into()],
         aggregation_capabilities: vec!["bounded_signal_families_v1".into()],
     };
@@ -213,14 +237,6 @@ fn exchange_session_v3(
     {
         return Err("duplicate candidate identity across score batches".into());
     }
-    let selected_channels: Vec<V3ChannelSelection> = serde_json::from_value(
-        request
-            .policy
-            .get("selected_channels")
-            .cloned()
-            .ok_or("missing channel selection")?,
-    )
-    .map_err(|error| format!("invalid channel selection: {error}"))?;
     let prepare = V3GuidanceRequest::Prepare {
         spi_version: V3_SPI_VERSION,
         job_id: request.job_id.clone(),
@@ -799,6 +815,52 @@ mod tests {
         assert!(
             exchange_session_v3(&mut Vec::new(), invalid.as_bytes(), &duplicate).is_err(),
             "duplicate candidate IDs must not evade validation across batch boundaries"
+        );
+    }
+
+    #[test]
+    fn v3_observation_scores_target_share_without_selection_influence() {
+        let request: GuidanceHostRequestV1 = serde_json::from_value(json!({
+            "request_version":"guidance_host_request_v1", "job_id":"mix", "request_id":"r",
+            "deadline_ms":1000, "provider":{"provider_id":"third-party", "program":"unused"},
+            "policy":{"observation_only":true,"selected_channels":[
+                {"channel":"artist", "policy":"target_share", "weight":0.0, "target_percent":75}]},
+            "context":{"scope":"global"}, "candidates":[{"candidate_id":"a"}]
+        }))
+        .unwrap();
+        let transcript = concat!(
+            "{\"type\":\"manifest\",\"spi_version\":3,\"provider_id\":\"third-party\",\"provider_version\":\"1\",\"protocol\":\"bliss-guidance-jsonl-v3\",\"capabilities\":[],\"channels\":[{\"channel\":\"artist\",\"scopes\":[\"global\"],\"supported_host_policies\":[\"target_share\"]}]}\n",
+            "{\"type\":\"prepared\",\"provider_id\":\"third-party\",\"snapshot_id\":null,\"diagnostics\":{}}\n",
+            "{\"type\":\"scores\",\"provider_id\":\"third-party\",\"request_id\":\"r\",\"signals\":[{\"candidate_id\":\"a\",\"channel\":\"artist\",\"scope\":\"global\",\"score\":0.8,\"confidence\":1.0}],\"diagnostics\":{}}\n",
+            "{\"type\":\"closed\",\"provider_id\":\"third-party\"}\n"
+        );
+        let mut written = Vec::new();
+        let (signals, _, _) =
+            exchange_session_v3(&mut written, transcript.as_bytes(), &request).unwrap();
+        assert_eq!(signals[0].score, 0.8);
+        assert_eq!(
+            selection_trace(&request, &signals).candidates[0].guidance[0].contribution,
+            0.0
+        );
+        let requests: Vec<Value> = String::from_utf8(written)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            requests[1]["selected_channels"][0]["policy"],
+            "target_share"
+        );
+        assert_eq!(requests[1]["selected_channels"][0]["target_percent"], 75);
+        let mut unsafe_request = request.clone();
+        unsafe_request.policy["selected_channels"][0]["weight"] = json!(0.5);
+        assert!(
+            exchange_session_v3(&mut Vec::new(), transcript.as_bytes(), &unsafe_request).is_err()
+        );
+        let mut active_request = request.clone();
+        active_request.policy["observation_only"] = json!(false);
+        assert!(
+            exchange_session_v3(&mut Vec::new(), transcript.as_bytes(), &active_request).is_err()
         );
     }
 
