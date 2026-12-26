@@ -750,6 +750,29 @@ mod tests {
     }
 
     #[test]
+    fn one_shot_transport_returns_the_canonical_lifecycle_response() {
+        let payload = json!({
+            "request_version":"unsupported", "job_id":"mix", "request_id":"r",
+            "provider":{"provider_id":"fixture", "program":"not-started"},
+            "policy":{}, "context":{"scope":"global"}, "candidates":[]
+        }).to_string();
+        let mut output = Vec::new();
+        super::score_stdio_request(payload.as_bytes(), &mut output).unwrap();
+        let response: GuidanceHostResponseV1 = serde_json::from_slice(&output).unwrap();
+        assert!(!response.valid);
+        assert_eq!(response.reader_lifecycle_v1, Some(ReaderLifecycleV1::NotStarted));
+    }
+
+    #[test]
+    fn one_shot_transport_rejects_malformed_and_oversized_input_without_output() {
+        for input in [b"not json".to_vec(), vec![b' '; 2 * 1024 * 1024 + 1]] {
+            let mut output = Vec::new();
+            assert!(super::score_stdio_request(input.as_slice(), &mut output).is_err());
+            assert!(output.is_empty());
+        }
+    }
+
+    #[test]
     fn v3_batches_candidate_cohort_in_one_prepared_session() {
         let candidates: Vec<Value> = (0..201)
             .map(|i| json!({"candidate_id":format!("c{i:03}")}))
