@@ -82,6 +82,7 @@ async fn main() -> std::io::Result<()> {
     let mut lms_server = String::new();
     let mut allow_db_upload = false;
     let mut guidance_stdio = false;
+    let mut guidance_request = String::new();
     let mut weights = String::new();
     let mut matrix_path = String::new();
     {
@@ -127,6 +128,11 @@ async fn main() -> std::io::Result<()> {
             StoreTrue,
             "Score one guidance request on standard input and write the response to standard output",
         );
+        arg_parse.refer(&mut guidance_request).add_option(
+            &["--guidance-request"],
+            Store,
+            "Score one guidance request from a private file and write the response to standard output",
+        );
         arg_parse
             .refer(&mut weights)
             .add_option(&["-w", "--weights"], Store, &weights_help);
@@ -138,6 +144,12 @@ async fn main() -> std::io::Result<()> {
         arg_parse.parse_args_or_exit();
     }
 
+    if guidance_stdio && !guidance_request.is_empty() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "choose one guidance input"));
+    }
+    if !guidance_request.is_empty() {
+        return guidance::score_stdio_request(std::fs::File::open(guidance_request)?, std::io::stdout().lock());
+    }
     if guidance_stdio {
         return guidance::score_stdio_request(std::io::stdin().lock(), std::io::stdout().lock());
     }
