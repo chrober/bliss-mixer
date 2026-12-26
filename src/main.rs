@@ -81,6 +81,7 @@ async fn main() -> std::io::Result<()> {
     let mut logging = "warn".to_string();
     let mut lms_server = String::new();
     let mut allow_db_upload = false;
+    let mut guidance_stdio = false;
     let mut weights = String::new();
     let mut matrix_path = String::new();
     {
@@ -121,6 +122,11 @@ async fn main() -> std::io::Result<()> {
             StoreTrue,
             "Allow uploading of database",
         );
+        arg_parse.refer(&mut guidance_stdio).add_option(
+            &["--guidance-stdio"],
+            StoreTrue,
+            "Score one guidance request on standard input and write the response to standard output",
+        );
         arg_parse
             .refer(&mut weights)
             .add_option(&["-w", "--weights"], Store, &weights_help);
@@ -130,6 +136,10 @@ async fn main() -> std::io::Result<()> {
             "Path to learned Mahalanobis matrix JSON file",
         );
         arg_parse.parse_args_or_exit();
+    }
+
+    if guidance_stdio {
+        return guidance::score_stdio_request(std::io::stdin().lock(), std::io::stdout().lock());
     }
 
     if logging.eq_ignore_ascii_case("trace")

@@ -5,7 +5,7 @@ use bliss_playlist_guidance_spi::{
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -19,6 +19,23 @@ const MAX_LOG_EVENT_BYTES: usize = 16 * 1024;
 // the response reports how many batch records did not fit.
 const MAX_BATCH_DIAGNOSTICS: usize = 64;
 const MAX_BATCH_DIAGNOSTIC_BYTES: usize = 256 * 1024;
+pub const MAX_HOST_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+
+/// Handle exactly one host request on private standard streams. The caller
+/// may give this process a provider-specific environment without putting
+/// credentials into the request or the shared HTTP server's environment.
+pub fn score_stdio_request(input: impl Read, mut output: impl Write) -> std::io::Result<()> {
+    let mut bytes = Vec::new();
+    input.take((MAX_HOST_REQUEST_BYTES + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_HOST_REQUEST_BYTES {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "guidance request exceeds size limit"));
+    }
+    let request: GuidanceHostRequestV1 = serde_json::from_slice(&bytes)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid guidance request"))?;
+    serde_json::to_writer(&mut output, &score(request))?;
+    output.write_all(b"\n")?;
+    output.flush()
+}
 
 pub fn capabilities() -> Value {
     serde_json::json!({ "bounded_signal_families_v1": true })

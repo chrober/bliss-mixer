@@ -1429,7 +1429,7 @@ pub async fn list(req: HttpRequest, payload: web::Json<ListParams>) -> impl Resp
 /// Bound the endpoint separately rather than increasing other API limits.
 pub fn guidance_score_resource() -> actix_web::Resource {
     web::resource("/api/guidance/score")
-        .app_data(web::JsonConfig::default().limit(2 * 1024 * 1024))
+        .app_data(web::JsonConfig::default().limit(guidance::MAX_HOST_REQUEST_BYTES))
         .route(web::post().to(guidance_score))
 }
 
