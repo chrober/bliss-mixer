@@ -769,7 +769,7 @@ mod tests {
     #[test]
     fn one_shot_transport_returns_the_canonical_lifecycle_response() {
         let payload = json!({
-            "request_version":"unsupported", "job_id":"mix", "request_id":"r",
+            "request_version":"unsupported", "job_id":"mix", "request_id":"r", "deadline_ms":1000,
             "provider":{"provider_id":"fixture", "program":"not-started"},
             "policy":{}, "context":{"scope":"global"}, "candidates":[]
         }).to_string();
