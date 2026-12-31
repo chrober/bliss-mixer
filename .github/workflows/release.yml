@@ -158,7 +158,7 @@ jobs:
             -arch x86_64 target/x86_64-apple-darwin/release/bliss-mixer \
             -arch arm64 target/aarch64-apple-darwin/release/bliss-mixer \
             -output dist/bliss-mixer-mac
-          lipo -verify_arch x86_64 arm64 dist/bliss-mixer-mac
+          lipo dist/bliss-mixer-mac -verify_arch x86_64 arm64
           chmod 0755 dist/bliss-mixer-mac
           (cd dist && shasum -a 256 bliss-mixer-mac > bliss-mixer-mac.sha256)
       - uses: actions/upload-artifact@v7
